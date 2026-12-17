@@ -7,7 +7,8 @@ import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { readEvents, streamError, type CaseStreamEvent } from "../lib/case-stream";
 import { announceChatUpdate, subscribeToChatUpdates } from "../lib/chat-updates";
-import type { Chat, ChatMessage } from "../lib/types";
+import type { Chat, ChatAttachment, ChatMessage } from "../lib/types";
+import { describeFile, uploadError } from "../lib/attachments";
 import { useSidebar } from "./SidebarProvider";
 import CaseActions from "./CaseActions";
 
@@ -30,6 +31,37 @@ const markdownComponents: Components = {
     return <td {...props}>{isDate ? <span className="markdown-table-date">{children}</span> : children}</td>;
   },
 };
+
+function FileList({ files, chatId, remove }: {
+  files: ChatAttachment[];
+  chatId?: string;
+  remove?: (index: number) => void;
+}) {
+  return (
+    <ul className="flex gap-2 overflow-x-auto py-2 text-xs text-[var(--text-secondary)]">
+      {files.map((file, index) => {
+        const label = (
+          <>
+            <span className="block truncate font-semibold text-[var(--text-primary)]">{file.name}</span>
+            {file.size < 1024 ? `${file.size} B` : `${Math.ceil(file.size / 1024)} KB`}
+            {file.media_type === "application/octet-stream" && " · Download only"}
+          </>
+        );
+        return (
+          <li key={file.id ?? index} title={file.name}
+            className="flex shrink-0 items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-tertiary)] px-3 py-2">
+            {file.id && chatId ? (
+              <a className="max-w-48 hover:underline" download={file.name}
+                href={`/api/chats/${chatId}/files/${file.id}`} aria-label={`Download ${file.name}`}>{label}</a>
+            ) : <div className="max-w-48">{label}</div>}
+            {remove && <button type="button" onClick={() => remove(index)} aria-label={`Remove ${file.name}`}
+              className="size-7 cursor-pointer rounded-full text-lg hover:bg-[var(--bg-elevated)]">×</button>}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
 
 // ── Copy button ────────────────────────────────────────────────────────────
 function CopyButton({ text }: { text: string }) {
@@ -436,6 +468,17 @@ export default function ChatView({ chatId }: ChatViewProps) {
 
   // Follow-up state
   const [inputValue, setInputValue] = useState("");
+  const [files, setFiles] = useState<File[]>([]);
+  const [fileError, setFileError] = useState<string>();
+  const [draggingFiles, setDraggingFiles] = useState(false);
+  const fileInput = useRef<HTMLInputElement>(null);
+
+  function addFiles(selection: FileList) {
+    const next = [...files, ...Array.from(selection)];
+    const error = uploadError(next);
+    setFileError(error);
+    if (!error) setFiles(next);
+  }
   const [isFollowingUp, setIsFollowingUp] = useState(false);
   const [followUpStreamText, setFollowUpStreamText] = useState("");
 
@@ -632,29 +675,35 @@ export default function ChatView({ chatId }: ChatViewProps) {
 
   // ── Follow-up message stream (SSE) ────────────────────────────────────
   const sendFollowUp = useCallback(async () => {
-    const question = inputValue.trim();
+    const question = inputValue.trim() || (files.length ? "Review the attached files in the context of this case." : "");
     if (!question || isFollowingUp || isStreaming) return;
 
     const request = new AbortController();
     activeRequest.current = request;
     followLatest.current = true;
     setInputValue("");
+    setFiles([]);
+    setFileError(undefined);
     if (inputRef.current) inputRef.current.style.height = "auto";
     setIsFollowingUp(true);
     setFollowUpStreamText("");
 
     setError(null);
-    const pendingMessage: ChatMessage = { role: "user", content: question, timestamp: Date.now() };
+    const pendingMessage: ChatMessage = {
+      role: "user", content: question, timestamp: Date.now(), attachments: files.map(describeFile),
+    };
     setChat((previous) => previous
       ? { ...previous, messages: [...previous.messages, pendingMessage] }
       : previous
     );
 
     try {
+      const body = new FormData();
+      body.set("question", question);
+      for (const file of files) body.append("files", file);
       const res = await fetch(`/api/chats/${chatId}/chat`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question }),
+        body,
         signal: request.signal,
       });
 
@@ -690,7 +739,8 @@ export default function ChatView({ chatId }: ChatViewProps) {
     } catch (err) {
       if (request.signal.aborted) return;
       setError(err instanceof Error ? err.message : "Something went wrong");
-      setInputValue(question);
+      setInputValue(inputValue);
+      setFiles(files);
       setFollowUpStreamText("");
       setChat((previous) => previous
         ? { ...previous, messages: previous.messages.filter((message) => message !== pendingMessage) }
@@ -701,7 +751,7 @@ export default function ChatView({ chatId }: ChatViewProps) {
       if (activeRequest.current === request) activeRequest.current = null;
       setIsFollowingUp(false);
     }
-  }, [chatId, inputValue, isFollowingUp, isStreaming]);
+  }, [chatId, inputValue, files, isFollowingUp, isStreaming]);
 
   function stopLookup() {
     activeRequest.current?.abort();
@@ -757,9 +807,43 @@ export default function ChatView({ chatId }: ChatViewProps) {
   const summary = chat.messages.find((message) => message.role === "assistant");
   const summaryDone = !isStreaming && Boolean(summary);
   const busyStreaming = isStreaming || isFollowingUp;
+  const canAttach = summaryDone && !isFollowingUp;
+  const sendDisabled = busyStreaming || (!inputValue.trim() && !files.length);
 
   return (
-    <div className="flex h-full flex-col relative">
+    <div
+      className="flex h-full flex-col relative"
+      onDragOver={event => {
+        if (!event.dataTransfer.types.includes("Files")) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = canAttach ? "copy" : "none";
+        setDraggingFiles(canAttach);
+      }}
+      onDragLeave={event => {
+        if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
+        setDraggingFiles(false);
+      }}
+      onDrop={event => {
+        if (!event.dataTransfer.types.includes("Files")) return;
+        event.preventDefault();
+        setDraggingFiles(false);
+        if (!canAttach) return;
+        if (Array.from(event.dataTransfer.items).some(item => item.webkitGetAsEntry?.()?.isDirectory)) {
+          setFileError("Drop individual files or zip the folder first.");
+          return;
+        }
+        addFiles(event.dataTransfer.files);
+        inputRef.current?.focus({ preventScroll: true });
+      }}
+    >
+      {draggingFiles && canAttach && (
+        <div role="status" className="pointer-events-none absolute inset-3 z-30 grid place-items-center rounded-2xl border-2 border-dashed border-[var(--accent)] bg-black/75 backdrop-blur-sm">
+          <div className="text-center">
+            <p className="text-lg font-bold">Drop files to attach</p>
+            <p className="mt-1 text-sm text-[var(--text-secondary)]">Up to 10 files · 10 MiB total</p>
+          </div>
+        </div>
+      )}
       {/* Modals */}
       {captchaModal && (
         <CaptchaModal
@@ -841,7 +925,7 @@ export default function ChatView({ chatId }: ChatViewProps) {
 
       {/* Messages area */}
       <div ref={scrollRef} onScroll={handleScroll} data-case-viewport className="flex-1 overflow-y-auto">
-        <div ref={contentRef} className="max-w-4xl mx-auto px-4 md:px-6 pt-16 md:pt-20 pb-36 md:pb-40">
+        <div ref={contentRef} className="max-w-4xl mx-auto px-4 md:px-6 pt-16 md:pt-20 pb-6">
 
           {/* Initial user message */}
           <div className="mb-8 md:mb-10">
@@ -900,7 +984,10 @@ export default function ChatView({ chatId }: ChatViewProps) {
                 {msg.role === "assistant" ? (
                   <AssistantBubble content={msg.content} />
                 ) : (
-                  <UserBubble content={msg.content} />
+                  <>
+                    <UserBubble content={msg.content} />
+                    {!!msg.attachments?.length && <FileList files={msg.attachments} chatId={chatId} />}
+                  </>
                 )}
               </div>
             );
@@ -967,11 +1054,35 @@ export default function ChatView({ chatId }: ChatViewProps) {
 
       {/* Floating follow-up input — shown once the initial summary is done */}
       {summaryDone && (
-        <div className="absolute bottom-0 left-0 right-0 pointer-events-none pb-4 md:pb-5 px-3 md:px-6">
+        <div className="shrink-0 pb-4 md:pb-5 px-3 md:px-6">
           <div className="ui-appear max-w-3xl mx-auto pointer-events-auto">
+            {fileError && <p role="alert" className="mb-2 text-xs text-red-400">{fileError}</p>}
+            {!busyStreaming && files.length > 0 && (
+              <FileList files={files.map(describeFile)} remove={index => {
+                setFiles(files.filter((_, i) => i !== index));
+                setFileError(undefined);
+              }} />
+            )}
             <div className="composer-field flex items-end gap-2 md:gap-3 rounded-2xl px-3 md:px-4 py-2.5 md:py-3">
+              <input hidden multiple type="file" ref={fileInput} onChange={event => {
+                if (event.target.files) addFiles(event.target.files);
+                event.target.value = "";
+              }} />
+              <button type="button" aria-label="Attach files" title="Attach up to 10 files (10 MiB total)"
+                disabled={busyStreaming} onClick={() => fileInput.current?.click()}
+                className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--accent)] disabled:opacity-50">
+                <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                  <path d="m21 11-9.4 9.4a6 6 0 0 1-8.5-8.5L13 2a4 4 0 0 1 5.7 5.7l-10 10a2 2 0 0 1-2.8-2.8L15 5.8" />
+                </svg>
+              </button>
               <textarea
                 ref={inputRef}
+                onPaste={event => {
+                  if (event.clipboardData.files.length) {
+                    event.preventDefault();
+                    addFiles(event.clipboardData.files);
+                  }
+                }}
                 rows={1}
                 value={inputValue}
                 onChange={(e) => {
@@ -988,7 +1099,7 @@ export default function ChatView({ chatId }: ChatViewProps) {
                 aria-label="Ask a follow-up"
                 placeholder="Ask a follow-up…"
                 disabled={busyStreaming}
-                className="flex-1 self-center bg-transparent resize-none outline-none focus:outline-none text-sm leading-6"
+                className="min-w-0 flex-1 self-center bg-transparent resize-none outline-none focus:outline-none text-sm leading-6"
                 style={{
                   color: "var(--text-primary)",
                   fontFamily: "var(--font-body)",
@@ -1001,12 +1112,12 @@ export default function ChatView({ chatId }: ChatViewProps) {
               <button
                 onClick={sendFollowUp}
                 aria-label="Send follow-up"
-                disabled={busyStreaming || !inputValue.trim()}
+                disabled={sendDisabled}
                 className="shrink-0 w-8 h-8 rounded-lg flex items-center justify-center transition-all duration-150"
                 style={{
-                  background: busyStreaming || !inputValue.trim() ? "var(--bg-elevated)" : "var(--accent)",
-                  color: busyStreaming || !inputValue.trim() ? "var(--text-muted)" : "var(--bg-primary)",
-                  cursor: busyStreaming || !inputValue.trim() ? "not-allowed" : "pointer",
+                  background: sendDisabled ? "var(--bg-elevated)" : "var(--accent)",
+                  color: sendDisabled ? "var(--text-muted)" : "var(--bg-primary)",
+                  cursor: sendDisabled ? "not-allowed" : "pointer",
                 }}
               >
                 {isFollowingUp ? (

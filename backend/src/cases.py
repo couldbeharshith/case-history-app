@@ -7,6 +7,7 @@ from fastapi.responses import StreamingResponse
 from src.conversations import Conversation, ConversationStore, Message
 from src.errors import FIRAttachmentError, OperationError
 from src.llm import stream_followup, stream_summary, upload_fir_file
+from src.models import Attachment
 from src.operations import Operation, Operations
 from src.scraper import scrape_case_data_interactive
 from src.titles import generate_case_title
@@ -25,7 +26,9 @@ class Cases:
             operation, lambda: self._generate_summary(operation, cnr_num, extract_fir)
         )
 
-    async def start_followup(self, chat_id: str, question: str) -> StreamingResponse:
+    async def start_followup(
+        self, chat_id: str, question: str, attachments: list[Attachment]
+    ) -> StreamingResponse:
         operation = self.operations.reserve(chat_id)
         try:
             conversation = await asyncio.to_thread(self.store.read, chat_id)
@@ -38,7 +41,7 @@ class Cases:
             raise
         return self.operations.start(
             operation,
-            lambda: self._generate_followup(operation, conversation, question),
+            lambda: self._generate_followup(operation, conversation, question, attachments),
         )
 
     def _generate_summary(
@@ -82,17 +85,22 @@ class Cases:
         return {"title": title} if title else None
 
     def _generate_followup(
-        self, operation: Operation, conversation: Conversation, question: str
+        self,
+        operation: Operation,
+        conversation: Conversation,
+        question: str,
+        attachments: list[Attachment],
     ) -> None:
         saved_file_id = conversation.fir_file_id
         fir_url = conversation.fir_file_url
         file_id = saved_file_id or (upload_fir_file(fir_url) if fir_url else None)
-        messages = [*conversation.messages, Message(role="user", content=question)]
+        user = Message(role="user", content=question, attachments=attachments)
+        messages = [*conversation.messages, user]
         answer, file_id = self._generate_text(
             operation,
             lambda attachment: stream_followup(
                 conversation.summary,
-                [message.model_dump() for message in messages],
+                [message.model_input() for message in messages],
                 conversation.overview_img_b64 or "",
                 attachment,
             ),

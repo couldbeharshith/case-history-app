@@ -1,7 +1,15 @@
+export interface ChatAttachment {
+  id?: string;
+  name: string;
+  size: number;
+  media_type: string;
+}
+
 export interface ChatMessage {
   role: "user" | "assistant";
   content: string;
   timestamp: number;
+  attachments?: ChatAttachment[];
 }
 
 export interface Chat {

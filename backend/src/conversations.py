@@ -8,10 +8,21 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from src.models import Attachment
+
 
 class Message(BaseModel):
     role: Literal["user", "assistant"]
     content: str
+    attachments: list[Attachment] = Field(default_factory=list)
+
+    def model_input(self) -> dict:
+        if not self.attachments:
+            return {"role": self.role, "content": self.content}
+        parts = [{"type": "input_text", "text": self.content}]
+        for attachment in self.attachments:
+            parts.extend(attachment.model_parts())
+        return {"role": self.role, "content": parts}
 
 
 class Conversation(BaseModel):

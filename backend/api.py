@@ -1,10 +1,12 @@
+import base64
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi import Path as RoutePath
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from src.cases import Cases
 from src.config import DATA_DIR
@@ -53,7 +55,25 @@ def create_app(data_dir: Path = DATA_DIR, *, max_active: int = 4) -> FastAPI:
 
     @application.post("/chat")
     async def chat(body: ChatRequest) -> StreamingResponse:
-        return await cases.start_followup(body.chat_id, body.question)
+        return await cases.start_followup(body.chat_id, body.question, body.attachments)
+
+    @application.get("/chat/{chat_id}/files/{file_id}")
+    def download(chat_id: ChatIdPath, file_id: UUID) -> Response:
+        conversation = store.read(chat_id)
+        if conversation:
+            for message in conversation.messages:
+                for file in message.attachments:
+                    if file.id == file_id:
+                        return Response(
+                            base64.b64decode(file.data),
+                            media_type="application/octet-stream",
+                            headers={
+                                "Content-Disposition": "attachment",
+                                "X-Content-Type-Options": "nosniff",
+                                "Cache-Control": "no-store",
+                            },
+                        )
+        raise HTTPException(status_code=404, detail="Attachment unavailable.")
 
     @application.get("/all-ps")
     def get_all_ps() -> dict[str, list[str]]:
@@ -66,5 +86,5 @@ def create_app(data_dir: Path = DATA_DIR, *, max_active: int = 4) -> FastAPI:
 
     return application
 
- 
+
 app = create_app()

@@ -9,7 +9,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from api import create_app
-from src.conversations import ConversationStore
+from src.conversations import Conversation, ConversationStore
 from src.errors import OperationError
 from src.operations import Operations
 
@@ -73,6 +73,41 @@ class CaseApiTests(unittest.TestCase):
             [message.content for message in conversation.messages],
             ["When?", "The next hearing"],
         )
+
+    def test_followup_uploads_and_case_scoped_downloads(self):
+        self.store.write("one", Conversation(cnr_num="ABC", summary="Summary"))
+        self.store.write("two", Conversation(cnr_num="XYZ", summary="Another case"))
+        files = [
+            {
+                "id": f"ef36cb16-69c7-42bc-bf52-fd3033a6f7e{i}",
+                "name": name,
+                "media_type": media_type,
+                "data": base64.b64encode(data).decode(),
+            }
+            for i, (name, media_type, data) in enumerate([
+                ("record.pdf", "application/pdf", b"%PDF-1.5"),
+                ("scan.png", "image/png", b"image"),
+                ("sample.bin", "application/octet-stream", b"\x00\xff"),
+            ])
+        ]
+        payload = {"chat_id": "one", "question": "Review", "attachments": files}
+        with patch("src.cases.stream_followup", side_effect=lambda *args: (part for part in ["OK"])) as model:
+            response = self.client.post("/chat", json=payload)
+            self.assertEqual(events(response)[-1]["type"], "complete")
+            self.client.post("/chat", json={"chat_id": "one", "question": "More?"})
+        parts = model.call_args.args[1][0]["content"]
+        self.assertEqual(parts[1]["file_data"], "data:application/pdf;base64,JVBERi0xLjU=")
+        self.assertEqual(parts[3]["image_url"], "data:image/png;base64,aW1hZ2U=")
+        self.assertIn("download only", parts[4]["text"])
+        file_id = files[-1]["id"]
+        download = self.client.get(f"/chat/one/files/{file_id}")
+        self.assertEqual(download.content, b"\x00\xff")
+        self.assertEqual(download.headers["content-disposition"], "attachment")
+        self.assertEqual(self.client.get(f"/chat/two/files/{file_id}").status_code, 404)
+        payload["attachments"] = files * 4
+        self.assertEqual(self.client.post("/chat", json=payload).status_code, 422)
+        payload["attachments"] = [dict(files[0], data="!")]
+        self.assertEqual(self.client.post("/chat", json=payload).status_code, 422)
 
     def test_incomplete_lookup_keeps_previous_summary(self):
         def interrupted(*args):

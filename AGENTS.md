@@ -41,7 +41,8 @@ bun run start                                                # Serve the complet
 2. `POST /api/chats/<id>/stream` calls FastAPI’s `GET /case-summary`. `api.create_app` owns a process-local `Operations` registry. It starts a worker thread per lookup and cancels active operations on shutdown.
 3. `scraper.scrape_case_data_interactive` streams progress and manual-input requests. The browser replies through `POST /api/chats/<id>/input` → `POST /manual-input/<id>`. The optional FIR station picker reads `/api/chats/all-ps` → `/all-ps`.
 4. `Cases._generate_summary` sends the overview image, hearing rows and optional FIR to the model. It saves the completed result to `backend/data/<id>/conv_history.json`, then emits `complete`. Next.js saves the displayed messages and title to `frontend/chat-data/<id>.json`.
-5. `POST /api/chats/<id>/chat` forwards to `POST /chat`. `Cases._generate_followup` reloads backend context and re-uploads the FIR from its saved URL when available. Each side persists the completed turn.
+5. `POST /api/chats/<id>/chat` accepts multipart follow-ups or legacy JSON and forwards JSON to `POST /chat`. `Cases._generate_followup` reuses the saved FIR file ID when available. Each side persists the completed turn.
+6. After the summary, users can drop files onto the chat, paste them or use the picker. Follow-ups accept up to 10 attachments totaling 10 MiB per message. Next.js stores metadata and FastAPI stores base64 data in the conversation. `frontend/src/lib/attachments.ts` maps extensions to model inputs. Other files are download-only. Downloads use the case and file IDs. Deleting the frontend chat leaves backend files intact.
 
 **Non-obvious details**
 
