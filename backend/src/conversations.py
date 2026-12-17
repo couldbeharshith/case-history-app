@@ -18,6 +18,7 @@ class Conversation(BaseModel):
     cnr_num: str
     extract_fir: bool = True
     fir_file_url: str | None = None
+    fir_file_id: str | None = None
     summary: str
     title: str | None = None
     messages: list[Message] = Field(default_factory=list)
@@ -53,8 +54,12 @@ class ConversationStore:
 
         conversation = Conversation.model_validate(data)
         if not conversation.overview_img_b64:
-            image = (directory / "case_overview.png").read_bytes()
-            conversation.overview_img_b64 = base64.b64encode(image).decode("ascii")
+            try:
+                image = (directory / "case_overview.png").read_bytes()
+            except FileNotFoundError:
+                pass
+            else:
+                conversation.overview_img_b64 = base64.b64encode(image).decode("ascii")
         return conversation
 
     def write(self, chat_id: str, conversation: Conversation) -> None:

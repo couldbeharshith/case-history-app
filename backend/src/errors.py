@@ -8,6 +8,10 @@ class ClientDisconnected(Exception):
     pass
 
 
+class FIRAttachmentError(Exception):
+    pass
+
+
 class InputExpired(OperationError):
     def __init__(self) -> None:
         super().__init__("The input request expired. Start the lookup again.")

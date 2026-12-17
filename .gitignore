@@ -21,7 +21,8 @@ wheels/
 
 .env
 
-temp/
+/temp/
+/agent_temp/
 
 frontend/chat-data/
 backend/data/*/

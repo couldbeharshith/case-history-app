@@ -45,6 +45,7 @@ bun run start                                                # Serve the complet
 
 **Non-obvious details**
 
+- eCourts replaces the first CAPTCHA after a delayed `casestatus/getCaptcha` request. Keep `_search_case` waiting for the replacement image on initial navigation and retries.
 - `backend/src/config.py` loads the root `.env` at import with `override=True`, so its values win over shell settings. Restart the backend after changing settings, cached prompts (`load_prompt`), or the cached station catalog (`ConversationStore.stations`, `district._station_districts`).
 - Keep a single API worker: `Operations.reserve` allows one operation per chat and four per process by default. Manual input must reach the same process. `operations.py` sets a 120-second input timeout and 15-second SSE heartbeat. `config.MAX_CAPTCHA_RETRIES` is 3.
 - `frontend/src/lib/backend-stream.ts::relayCaseStream` requires nonempty text and a `complete` event for `X-CaseFlow-Stream: 2`. An `Error:` progress event or interrupted v2 stream prevents the frontend save. The summary route re-reads the chat before saving to preserve a manual rename.
@@ -54,7 +55,7 @@ bun run start                                                # Serve the complet
 
 - `start.py` uses the invoking Python interpreter, starts the **built** frontend with npm and opens an ngrok tunnel to port 3000. The documented two-terminal setup runs locally without ngrok. Docker uses its own launcher and takes the frontend port from `PORT`.
 - The README describes a 16-character CNR. FastAPI accepts 1–128 characters and rejects blanks. `.env.example` lists `OPENAI_API_KEY` and `LOG_LEVEL` but omits `HEADLESS`. The frontend README points to `app/page.tsx` and Geist, while the app uses `src/app/page.tsx` and Google Fonts via `globals.css`.
-- Ask the user before spawning or running sub-agents. The root `.gitignore` currently omits an explicit `agent_temp/` rule.
+- Ask the user before spawning or running sub-agents.
 
 ## General Working Rules (User Preferences)
 

@@ -7,6 +7,7 @@ from queue import Empty, Queue
 from time import monotonic
 
 from fastapi.responses import StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from src.config import get_logger
 from src.errors import ClientDisconnected, InputExpired, OperationError
@@ -114,8 +115,14 @@ class Operation:
             self.disconnected.set()
 
     def response(self) -> StreamingResponse:
-        return StreamingResponse(
-            self._frames(),
+        return OperationResponse(self)
+
+
+class OperationResponse(StreamingResponse):
+    def __init__(self, operation: Operation) -> None:
+        self.operation = operation
+        super().__init__(
+            operation._frames(),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -123,6 +130,12 @@ class Operation:
                 "X-CaseFlow-Stream": "2",
             },
         )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.operation.disconnected.set()
 
 
 class Operations:
@@ -166,6 +179,7 @@ class Operations:
         def run() -> None:
             error = None
             try:
+                operation.ensure_connected()
                 metadata = work()
                 operation.publish(
                     SSEvent(type=SSEventType.COMPLETE, content=None, metadata=metadata)

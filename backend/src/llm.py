@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Generator
+from itertools import chain
 from tempfile import TemporaryFile
+from time import monotonic
 
 import requests
+from openai import APIError, OpenAIError
 
 from src.config import (
     CAPTCHA_PROMPT_FILE,
@@ -14,11 +17,12 @@ from src.config import (
     get_openai_client,
     load_prompt,
 )
+from src.errors import FIRAttachmentError
 from src.models import CaptchaText, OptionSelect
 
 logger = get_logger(__name__)
 
-MAX_FIR_BYTES = 512 * 1024 * 1024
+MAX_FIR_BYTES = 50_000_000
 
 
 def solve_captcha(b64_image: str) -> str:
@@ -74,7 +78,8 @@ def build_summary_text(history: list[dict[str, str]]) -> str:
     parts: list[str] = [
         (
             'Each entry of the case history is separated by "---". '
-            "Note: Entries given below may not be of right chronological order.\n"
+            "Entries may be out of chronological order. "
+            "Row numbers are 1-indexed in the Case History table in the overview image.\n"
         )
     ]
     for entry in history:
@@ -95,56 +100,85 @@ def upload_fir_file(fir_url: str | None) -> str | None:
     if not fir_url:
         return None
 
+    deadline = monotonic() + 30
     try:
         with (
             requests.get(
-                fir_url, stream=True, timeout=30, headers={"User-Agent": "Mozilla/5.0"}
+                fir_url, stream=True, timeout=(5, 10), headers={"User-Agent": "Mozilla/5.0"}
             ) as response,
             TemporaryFile() as file,
         ):
             response.raise_for_status()
+            if int(response.headers.get("Content-Length", 0)) >= MAX_FIR_BYTES:
+                raise ValueError("FIR file too large")
+            chunks = response.iter_content(64 * 1024)
+            header = next(chunks, b"")
+            if b"%PDF-" not in header[:1024]:
+                raise ValueError("FIR response is not a PDF")
             size = 0
-            for chunk in response.iter_content(64 * 1024):
+            for chunk in chain((header,), chunks):
+                if monotonic() >= deadline:
+                    raise TimeoutError("FIR download took too long")
                 size += len(chunk)
-                if size > MAX_FIR_BYTES:
+                if size >= MAX_FIR_BYTES:
                     raise ValueError("FIR file too large")
                 file.write(chunk)
 
             file.seek(0)
-            uploaded = get_openai_client().files.create(
-                file=("fir.pdf", file, "application/pdf"), purpose="user_data"
+            client = get_openai_client().with_options(timeout=30, max_retries=0)
+            uploaded = client.files.create(
+                file=("fir.pdf", file, "application/pdf"),
+                purpose="user_data",
             )
         return uploaded.id
-    except Exception:
-        logger.exception("FIR upload failed")
+    except (requests.RequestException, OpenAIError, OSError, ValueError) as exc:
+        logger.warning("FIR attachment unavailable: %s", exc)
         return None
 
 
-def _stream_text(messages: list[dict]) -> Generator[str]:
-    with get_openai_client().responses.create(
-        model=OPENAI_MODEL,
-        input=messages,
-        reasoning={"effort": "low"},
-        stream=True,
-    ) as stream:
-        for event in stream:
-            if event.type == "response.output_text.delta":
-                yield event.delta
-            elif event.type == "response.completed":
-                return
-            elif event.type in {"error", "response.failed", "response.incomplete"}:
-                raise RuntimeError("The provider did not complete its response")
+def _stream_text(messages: list[dict], file_id: str | None) -> Generator[str]:
+    sent_text = False
+    try:
+        with get_openai_client().responses.create(
+            model=OPENAI_MODEL,
+            input=messages,
+            reasoning={"effort": "low"},
+            stream=True,
+        ) as stream:
+            for event in stream:
+                if event.type == "response.output_text.delta":
+                    if event.delta:
+                        sent_text = True
+                        yield event.delta
+                elif event.type == "response.completed":
+                    return
+                elif event.type in {"error", "response.failed", "response.incomplete"}:
+                    error = event if event.type == "error" else event.response.error
+                    if file_id and not sent_text and error and file_id in error.message:
+                        raise FIRAttachmentError
+                    raise RuntimeError("The provider did not complete its response")
+    except APIError as exc:
+        if file_id and not sent_text and (
+            (exc.param or "").endswith("file_id")
+            or exc.code in {"file_not_found", "invalid_file"}
+            or file_id in exc.message
+        ):
+            raise FIRAttachmentError from exc
+        raise
+
     raise RuntimeError("The provider closed the stream before completing its response")
 
 
 def _case_attachments(overview_img_b64: str, file_id: str | None) -> list[dict]:
-    parts = [
-        {
-            "type": "input_image",
-            "image_url": f"data:image/png;base64,{overview_img_b64}",
-            "detail": "high",
-        }
-    ]
+    parts = []
+    if overview_img_b64:
+        parts.append(
+            {
+                "type": "input_image",
+                "image_url": f"data:image/png;base64,{overview_img_b64}",
+                "detail": "high",
+            }
+        )
     if file_id:
         parts.append({"type": "input_file", "file_id": file_id})
     return parts
@@ -165,7 +199,8 @@ def stream_summary(
                     *_case_attachments(overview_img_b64, file_id),
                 ],
             },
-        ]
+        ],
+        file_id,
     )
 
 
@@ -175,11 +210,13 @@ def stream_followup(
     overview_img_b64: str,
     file_id: str | None,
 ) -> Generator[str]:
+    attachments = _case_attachments(overview_img_b64, file_id)
     yield from _stream_text(
         [
             {"role": "system", "content": load_prompt(SUMMARY_PROMPT_FILE)},
-            {"role": "user", "content": _case_attachments(overview_img_b64, file_id)},
+            *([{"role": "user", "content": attachments}] if attachments else []),
             {"role": "assistant", "content": summary},
             *follow_up_messages,
-        ]
+        ],
+        file_id,
     )

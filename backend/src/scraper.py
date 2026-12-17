@@ -10,11 +10,12 @@ from typing import TypedDict
 from bs4 import BeautifulSoup
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Page
+from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
 from src.browser import Browser
 from src.config import CASE_URL, FIR_URL, HEADLESS, MAX_CAPTCHA_RETRIES, get_logger
 from src.district import get_district_and_ps
-from src.errors import InputExpired
+from src.errors import InputExpired, OperationError
 from src.llm import solve_captcha
 from src.models import SSEvent, SSEventType
 
@@ -88,54 +89,105 @@ def _try_get_fir_details(page: Page) -> tuple[str, str, str] | None:
 
 
 # ── Captcha + CNR entry ──────────────────────────────────────────────────────
-def enter_cnr_and_solve_captcha(page: Page, cnr: str) -> None:
-    """Type the CNR, solve the captcha image, and retry up to *MAX_CAPTCHA_RETRIES*."""
+def _search_case(
+    page: Page, cnr: str, read_captcha: Callable[[str, int], str]
+) -> None:
     for attempt in range(1, MAX_CAPTCHA_RETRIES + 1):
-        page.locator("#cino").type(cnr, delay=70)
-        page.wait_for_selector("#captcha_image", state="visible")
+        page.locator("#cino").fill(cnr)
+        # eCourts replaces the initial image after a delayed getCaptcha request.
+        try:
+            page.wait_for_function("""() => {
+                const image = document.querySelector('#captcha_image');
+                if (!image?.complete || !image.naturalWidth) return false;
+                const refresh = performance.getEntriesByType('resource')
+                    .findLast(entry => entry.name.includes('casestatus/getCaptcha'));
+                const download = performance.getEntriesByName(image.currentSrc, 'resource').at(-1);
+                return refresh && download && download.startTime >= refresh.responseEnd;
+            }""")
+        except PlaywrightTimeout as exc:
+            raise OperationError(
+                "The court portal did not finish loading the CAPTCHA. Please try again."
+            ) from exc
+        image = page.locator("#captcha_image").screenshot()
+        captcha = read_captcha(base64.b64encode(image).decode("ascii"), attempt)
+        page.locator("#fcaptcha_code").fill(captcha)
+        page.locator("#searchbtn").click()
 
-        img_bytes = page.locator("#captcha_image").screenshot()
-        b64 = base64.b64encode(img_bytes).decode("utf-8")
+        try:
+            result = page.wait_for_function("""() => {
+                const error = document.querySelector('#validateError.show .alert-danger-cust');
+                const message = error?.textContent.trim();
+                if (message) return {error: message};
+                const overview = document.querySelector('#history_cnr');
+                if (overview?.querySelector('table')) return {ready: true};
+                const text = overview?.textContent.trim();
+                if (text) return {text};
+                return false;
+            }""").json_value()
+        except PlaywrightTimeout as exc:
+            raise OperationError(
+                "The court portal took too long to return the case."
+            ) from exc
 
-        captcha = solve_captcha(b64)
-        page.locator("#fcaptcha_code").type(captcha, delay=40)
-        page.wait_for_timeout(50)
-        page.click("#searchbtn")
-        page.wait_for_timeout(500)
-
-        # wait till loading finishes (max 5s)
-        if page.locator("div.loader-txt").is_visible():
-            page.wait_for_selector("div.loader-txt", state="hidden", timeout=5000)
-
-        if not page.locator("div.modal-body.p-1").is_visible():
-            logger.info("Captcha solved on attempt %d", attempt)
+        if result.get("ready"):
             return
-
-        logger.warning("Captcha wrong (attempt %d/%d)", attempt, MAX_CAPTCHA_RETRIES)
+        if "text" in result:
+            if re.search(
+                r"no (?:case|record)s? found|(?:case|cnr).{0,40}does not exists?",
+                result["text"],
+                flags=re.IGNORECASE,
+            ):
+                raise OperationError("The court portal found no case for this CNR.")
+            return
+        if "captcha" not in result["error"].casefold():
+            raise OperationError(
+                "The court portal could not load this case. Check the CNR and try again."
+            )
         if attempt < MAX_CAPTCHA_RETRIES:
-            page.reload()
+            page.reload(wait_until="domcontentloaded")
 
-    raise RuntimeError(f"Failed to solve captcha after {MAX_CAPTCHA_RETRIES} attempts")
+    raise OperationError(
+        f"The court portal rejected the CAPTCHA {MAX_CAPTCHA_RETRIES} times. "
+        "Start the lookup again."
+    )
 
 
 # ── Case history extraction ──────────────────────────────────────────────────
-def _extract_history(page: Page) -> list[dict[str, str]]:
+def _extract_history(
+    page: Page, report: Callable[[str], None] = logger.debug
+) -> list[dict[str, str]]:
     """Click through each history row and collect structured data."""
-    table_html = page.locator("table.history_table").inner_html()
-    rows = html_table_to_rows(table_html)[1:]  # skip header
+    table = page.locator("#history_cnr table.history_table")
+    table_rows = table.locator("tr")
+    rows = table_rows.evaluate_all("""rows => rows.slice(1).map(row => ({
+        cells: Array.from(row.cells, cell => cell.textContent.trim()),
+        onclick: row.cells[1]?.querySelector('a[onclick]')?.getAttribute('onclick'),
+    }))""")
+    detail_panel = page.locator("#caseBusinessDiv_cnr")
+    detail = page.locator("#caseBusinessDiv_cnr:visible #mydiv")
+    back = page.locator("#caseBusinessDiv_back")
 
     history: list[dict[str, str]] = []
-    for idx, row in enumerate(rows):
-        judge, info, hearing_date, purpose = row
-        onclick: str = info["onclick"]
-        business_on_date = onclick.split(",")[6]
-
-        page.evaluate(onclick)
-        page.wait_for_load_state("domcontentloaded")
-        page.wait_for_timeout(500)
-
-        content = page.locator("#mydiv").inner_text()
-        content = re.sub(r"\t+", "\t", content)
+    for row_num, row in enumerate(rows, start=1):
+        if len(row["cells"]) != 4:
+            continue
+        judge, business_on_date, hearing_date, purpose = row["cells"]
+        content = ""
+        if onclick := row.get("onclick"):
+            arguments = onclick.split(",", 7)
+            if len(arguments) > 7:
+                business_on_date = arguments[6].strip(" \t\"'") or business_on_date
+            link = table_rows.nth(row_num).locator("td:nth-child(2) a[onclick]").first
+            try:
+                link.click()
+                content = re.sub(r"\t+", "\t", detail.inner_text())
+                back.click()
+                detail_panel.wait_for(state="hidden")
+            except PlaywrightTimeout as exc:
+                raise OperationError(
+                    "The court portal did not return the full hearing history. "
+                    "Try the lookup again."
+                ) from exc
 
         history.append(
             {
@@ -144,15 +196,12 @@ def _extract_history(page: Page) -> list[dict[str, str]]:
                 "hearing_date": hearing_date,
                 "purpose": purpose,
                 "content": content,
-                "row_num": (
-                    f"{idx + 1} (Row number of entry on 'Case History' table."
-                    " Refer to case overview image given to you. 1-indexed)"
-                ),
+                "row_num": str(row_num),
             }
         )
 
-        page.click("#caseBusinessDiv_back")
-        page.wait_for_load_state("domcontentloaded")
+        if row_num % 5 == 0 and row_num < len(rows):
+            report(f"Loaded {row_num} of {len(rows)} hearing rows")
 
     logger.info("Extracted %d history entries", len(history))
     return history
@@ -161,53 +210,31 @@ def _extract_history(page: Page) -> list[dict[str, str]]:
 # ── FIR PDF lookup ───────────────────────────────────────────────────────────
 def _lookup_fir_pdf_url(
     page: Page,
+    district: str,
     police_stn: str,
     fir_num: str,
     fir_year: str,
-) -> str:
-    """Navigate the KSP FIR-search portal and return the direct PDF URL."""
-    page.goto(FIR_URL, wait_until="domcontentloaded")
-
-    # Select district
-    district_options = page.eval_on_selector(
-        "#district_id",
-        'el => Array.from(el.options).slice(1).map(o => o.textContent.trim()).join(",")',
-    )
-
-    district, ps = get_district_and_ps(police_stn)
-
-    logger.debug("District options (truncated): %s", district_options[:50])
-    if district is None:
-        raise ValueError("Police station district is unavailable")
-    logger.info("Selected district: %s", district)
-    page.select_option("#district_id", label=district)
-
-    # Select police station
-    page.wait_for_function("() => document.querySelector('#ps_id').options.length > 1")
-    ps_options = page.eval_on_selector(
-        "#ps_id",
-        'el => Array.from(el.options).slice(1).map(o => o.textContent.trim()).join(",")',
-    )
-
-    logger.debug("PS options (truncated): %s", ps_options[:65])
-    logger.info("Selected police station: %s", ps)
-    page.select_option("#ps_id", label=ps)
-
-    # Fill remaining fields
-    page.type("#fir_num", fir_num)
-    page.type("#captcha", page.locator("div.captcha").inner_text())
-    page.select_option("#year", label=fir_year)
+) -> str | None:
+    page.locator("#district_id").select_option(label=district)
+    page.locator("#ps_id").select_option(label=police_stn)
+    page.locator("#fir_num").fill(fir_num)
+    page.locator("#captcha").fill(page.locator("div.captcha").inner_text())
+    page.locator("#year").select_option(label=fir_year)
 
     # Navigate through popups to reach PDF
     with page.expect_popup() as popup_info:
         page.click("input.btn.btn-primary.btn-lg.pull-right.btnfir")
     fir_list_page = popup_info.value
-    fir_list_page.wait_for_load_state()
+    fir_list_page.wait_for_load_state("domcontentloaded")
+
+    heading = fir_list_page.locator("body > div > h1").first
+    if heading.is_visible() and "not" in heading.inner_text().lower():
+        return None
 
     with fir_list_page.expect_popup() as popup_info:
         fir_list_page.click("a.btn")
     fir_pdf_page = popup_info.value
-    fir_pdf_page.wait_for_load_state()
+    fir_pdf_page.wait_for_load_state("domcontentloaded")
 
     url = fir_pdf_page.url
     logger.info("FIR PDF URL: %s", url)
@@ -230,8 +257,7 @@ def scrape_case_data(
 
         # eCourts: enter CNR + captcha
         page.goto(CASE_URL, wait_until="domcontentloaded")
-        page.wait_for_timeout(1000)
-        enter_cnr_and_solve_captcha(page, cnr)
+        _search_case(page, cnr, lambda image, _: solve_captcha(image))
 
         # Screenshot overview (inject borders first)
         page.add_style_tag(content=_TABLE_BORDER_CSS)
@@ -255,9 +281,12 @@ def scrape_case_data(
                     f"FIR details: station={police_stn}, num={fir_num}, year={fir_year}"
                 )
                 try:
-                    fir_file_url = _lookup_fir_pdf_url(
-                        page, police_stn, fir_num, fir_year
-                    )
+                    district, station = get_district_and_ps(police_stn)
+                    if district is not None:
+                        page.goto(FIR_URL, wait_until="domcontentloaded")
+                        fir_file_url = _lookup_fir_pdf_url(
+                            page, district, station, fir_num, fir_year
+                        )
                 except (PlaywrightError, ValueError, OSError) as exc:
                     logger.warning("FIR lookup failed for CNR %s: %s", cnr, exc)
 
@@ -285,58 +314,19 @@ def scrape_case_data_interactive(
 
     _report(publish, "Thinking")
 
+    def read_captcha(image: str, attempt: int) -> str:
+        _report(publish, "Requesting user to solve captcha")
+        prompt = {"type": "solve_captcha", "captcha_img": image}
+        if attempt > 1:
+            prompt["error"] = "The portal rejected the previous CAPTCHA. Enter the new one."
+        return request_input(prompt)["captcha_text"]
+
     with Browser(headless=HEADLESS) as b:
         page = b.page
 
         _report(publish, "Starting gathering of case info")
         page.goto(CASE_URL, wait_until="domcontentloaded")
-        page.wait_for_timeout(1000)
-        page.locator("#cino").type(cnr, delay=70)
-        page.wait_for_selector("#captcha_image", state="visible")
-
-        # ── Captcha loop (user-solved) ───────────────────────────────
-        for attempt in range(1, MAX_CAPTCHA_RETRIES + 1):
-            img_bytes = page.locator("#captcha_image").screenshot()
-            b64 = base64.b64encode(img_bytes).decode("utf-8")
-
-            _report(publish, "Requesting user to solve captcha")
-            answer = request_input(
-                {
-                    "type": "solve_captcha",
-                    "captcha_img": b64,
-                    **(
-                        {"error": "Incorrect captcha, please try again"}
-                        if attempt > 1
-                        else {}
-                    ),
-                }
-            )
-            captcha_text = answer["captcha_text"]
-
-            page.locator("#fcaptcha_code").type(captcha_text, delay=40)
-            page.wait_for_timeout(50)
-            page.click("#searchbtn")
-            page.wait_for_timeout(500)
-
-            if page.locator("div.loader-txt").is_visible():
-                page.wait_for_selector("div.loader-txt", state="hidden", timeout=5000)
-
-            if not page.locator("div.modal-body.p-1").is_visible():
-                logger.info("Captcha solved on attempt %d", attempt)
-                break
-
-            logger.warning(
-                "Captcha wrong (attempt %d/%d)", attempt, MAX_CAPTCHA_RETRIES
-            )
-            if attempt < MAX_CAPTCHA_RETRIES:
-                page.reload()
-                page.wait_for_timeout(1000)
-                page.locator("#cino").type(cnr, delay=70)
-                page.wait_for_selector("#captcha_image", state="visible")
-        else:
-            raise RuntimeError(
-                f"Failed to solve captcha after {MAX_CAPTCHA_RETRIES} attempts"
-            )
+        _search_case(page, cnr, read_captcha)
 
         # ── Case data extraction ─────────────────────────────────────
         _report(publish, "Loading all hearings' data for case history")
@@ -346,7 +336,7 @@ def scrape_case_data_interactive(
             page.locator("#history_cnr").screenshot()
         ).decode("utf-8")
 
-        history = _extract_history(page)
+        history = _extract_history(page, lambda message: _report(publish, message))
 
         fir_file_url = None
         if extract_fir:
@@ -367,48 +357,15 @@ def scrape_case_data_interactive(
                     answer = request_input(
                         {"type": "district_ps", "police_station": police_stn}
                     )
-                    district = answer["district"]
-                    ps = answer["ps"]
-                    logger.info("User selected district=%s, ps=%s", district, ps)
-
-                    page.select_option("#district_id", label=district)
-                    page.wait_for_function(
-                        "() => document.querySelector('#ps_id').options.length > 1"
+                    fir_file_url = _lookup_fir_pdf_url(
+                        page, answer["district"], answer["ps"], fir_num, fir_year
                     )
-                    page.select_option("#ps_id", label=ps)
-
-                    page.type("#fir_num", fir_num)
-                    page.type("#captcha", page.locator("div.captcha").inner_text())
-                    page.select_option("#year", label=fir_year)
-
-                    with page.expect_popup() as popup_info:
-                        page.click("input.btn.btn-primary.btn-lg.pull-right.btnfir")
-
-                    fir_list_page = popup_info.value
-                    fir_list_page.wait_for_load_state("domcontentloaded")
-
-                    not_found_element = fir_list_page.locator("body > div > h1")
-                    if (
-                        not_found_element.is_visible()
-                        and "not" in not_found_element.inner_text().lower()
-                    ):
-                        logger.warning("FIR PDF not found for given CNR number.")
-                        fir_file_url = None
-                    else:
-                        with fir_list_page.expect_popup() as popup_info:
-                            fir_list_page.click("a.btn")
-                        fir_pdf_page = popup_info.value
-                        fir_pdf_page.wait_for_load_state()
-
-                        fir_file_url = fir_pdf_page.url
-                        logger.info("FIR PDF URL: %s", fir_file_url)
                 except (PlaywrightError, InputExpired) as exc:
                     logger.warning(
                         "FIR extraction failed; continuing without FIR: %s", exc
                     )
-                    _report(
-                        publish, "FIR not available — generating summary without it"
-                    )
+                if fir_file_url is None:
+                    _report(publish, "FIR not available — generating summary without it")
         else:
             _report(publish, "Skipping FIR extraction per user preference")
 

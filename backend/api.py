@@ -66,5 +66,5 @@ def create_app(data_dir: Path = DATA_DIR, *, max_active: int = 4) -> FastAPI:
 
     return application
 
-
+ 
 app = create_app()
